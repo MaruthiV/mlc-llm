@@ -16,6 +16,7 @@ from .cohere import cohere_loader, cohere_model
 from .deepseek import deepseek_loader, deepseek_model
 from .deepseek_v2 import deepseek_v2_loader, deepseek_v2_model
 from .eagle import eagle_loader, eagle_model
+from .eagle3 import eagle3_loader, eagle3_model
 from .gemma import gemma_loader, gemma_model
 from .gemma2 import gemma2_loader, gemma2_model
 from .gemma3 import gemma3_loader, gemma3_model
@@ -593,6 +594,19 @@ MODELS: Dict[str, Model] = {  # noqa: UP006
         quantize=make_quantization_functions(
             eagle_model.EagleForCausalLM,
             supports_awq=True,
+        ),
+    ),
+    "eagle3": Model(
+        name="eagle3",
+        model=eagle3_model.Eagle3ForCausalLM,
+        config=eagle3_model.Eagle3Config,
+        source={
+            "huggingface-torch": eagle3_loader.huggingface,
+            "huggingface-safetensor": eagle3_loader.huggingface,
+        },
+        quantize=make_quantization_functions(
+            eagle3_model.Eagle3ForCausalLM,
+            supports_awq=False,
         ),
     ),
     "bert": Model(

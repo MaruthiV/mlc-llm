@@ -43,6 +43,10 @@ class Qwen3Config(ConfigBase):
     dtype: str = "float32"
     max_batch_size: int = 1
     weight_block_size: Optional[Tuple[int, int]] = None  # noqa: UP006
+    # SPECTRA FORK: if non-empty, the target also exposes aux-hidden methods
+    # (batch_prefill_with_aux etc.) that return concat(hidden[layer_i]) at these
+    # layer indices alongside the standard logits. Used by EAGLE-3 draft head.
+    spectra_aux_layer_ids: Optional[Tuple[int, ...]] = None  # noqa: UP006
     kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)  # noqa: UP006
 
     def __post_init__(self):
@@ -255,6 +259,27 @@ class Qwen3Model(nn.Module):
         hidden_states = self.norm(hidden_states)
         return hidden_states
 
+    def forward_with_aux(
+        self, inputs: Tensor, paged_kv_cache: PagedKVCache, aux_layer_ids: Tuple[int, ...]
+    ):
+        """SPECTRA FORK: same as forward, but also returns the concatenation of hidden
+        states at the requested layer indices. Used to expose multi-layer features
+        to an EAGLE-3 draft head."""
+        hidden_states = inputs
+        aux_collected: list = []
+        aux_set = set(aux_layer_ids)
+        for layer_id, layer in enumerate(self.layers):
+            hidden_states = layer(hidden_states, paged_kv_cache, layer_id)
+            if layer_id in aux_set:
+                aux_collected.append(hidden_states)
+        # Reorder to match aux_layer_ids order (set above scrambles).
+        aux_by_layer = {lid: aux_collected[i] for i, lid in enumerate(sorted(aux_set))}
+        aux_concat = op.concat(
+            [aux_by_layer[lid] for lid in aux_layer_ids], dim=-1
+        )  # (B, T, len(aux_layer_ids) * H)
+        last_hidden = self.norm(hidden_states)
+        return last_hidden, aux_concat
+
 
 class Qwen3LMHeadModel(nn.Module):
     def __init__(self, config: Qwen3Config):
@@ -274,6 +299,7 @@ class Qwen3LMHeadModel(nn.Module):
         self.tensor_parallel_shards = config.tensor_parallel_shards
         self.head_dim = config.head_dim
         self.weight_block_size = config.weight_block_size
+        self.spectra_aux_layer_ids = config.spectra_aux_layer_ids  # SPECTRA FORK
 
     def to(self, dtype: Optional[str] = None):
         super().to(dtype=dtype)
@@ -348,6 +374,62 @@ class Qwen3LMHeadModel(nn.Module):
     def batch_verify(self, input_embeds: Tensor, paged_kv_cache: PagedKVCache):
         logits = self.batch_forward(input_embeds, paged_kv_cache)
         return logits, paged_kv_cache
+
+    # ---- SPECTRA FORK: EAGLE-3 aux-hidden methods ----
+    def _aux_forward(
+        self,
+        input_embeds: Tensor,
+        paged_kv_cache: PagedKVCache,
+        logit_positions: Optional[Tensor] = None,
+    ):
+        """Run all layers, return (logits_at_positions, aux_concat_at_all_positions)."""
+        op_ext.configure()
+        aux_layer_ids = self.spectra_aux_layer_ids
+        assert aux_layer_ids is not None
+        last_hidden, aux_concat = self.model.forward_with_aux(
+            input_embeds, paged_kv_cache, aux_layer_ids
+        )
+        if logit_positions is not None:
+            last_hidden_for_logits = op.take(last_hidden, logit_positions, axis=1)
+        else:
+            last_hidden_for_logits = last_hidden
+        if self.tie_word_embeddings:
+            logits = self.model.embed_tokens.lm_head_forward(last_hidden_for_logits)
+        else:
+            logits = self.lm_head(last_hidden_for_logits)
+        if logits.dtype != "float32":
+            logits = logits.astype("float32")
+        # SPECTRA FORK: cast aux to fp32 — tvmjs.Tensor.toArray() can't read fp16
+        # CPU staging tensors, so JS-side consumers expect fp32.
+        if aux_concat.dtype != "float32":
+            aux_concat = aux_concat.astype("float32")
+        return logits, aux_concat
+
+    def prefill_with_aux(self, input_embed: Tensor, paged_kv_cache: PagedKVCache):
+        op_ext.configure()
+        last_hidden, aux_concat = self.model.forward_with_aux(
+            input_embed, paged_kv_cache, self.spectra_aux_layer_ids
+        )
+        last_hidden_idx = index_last_token(last_hidden)
+        if self.tie_word_embeddings:
+            logits = self.model.embed_tokens.lm_head_forward(last_hidden_idx)
+        else:
+            logits = self.lm_head(last_hidden_idx)
+        if logits.dtype != "float32":
+            logits = logits.astype("float32")
+        if aux_concat.dtype != "float32":
+            aux_concat = aux_concat.astype("float32")
+        return logits, aux_concat, paged_kv_cache
+
+    def batch_prefill_with_aux(
+        self, input_embeds: Tensor, logit_positions: Tensor, paged_kv_cache: PagedKVCache
+    ):
+        logits, aux_concat = self._aux_forward(input_embeds, paged_kv_cache, logit_positions)
+        return logits, aux_concat, paged_kv_cache
+
+    def decode_with_aux(self, input_embed: Tensor, paged_kv_cache: PagedKVCache):
+        logits, aux_concat = self._aux_forward(input_embed, paged_kv_cache)
+        return logits, aux_concat, paged_kv_cache
 
     def create_paged_kv_cache(
         self,
@@ -437,6 +519,26 @@ class Qwen3LMHeadModel(nn.Module):
                 },
             },
         }
+        # SPECTRA FORK: add aux-hidden methods to the spec when configured.
+        if self.spectra_aux_layer_ids:
+            aux_dim = len(self.spectra_aux_layer_ids) * self.hidden_size
+            mod_spec["prefill_with_aux"] = {
+                "input_embed": nn.spec.Tensor([1, "seq_len", self.hidden_size], self.dtype),
+                "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
+                "$": {"param_mode": "packed", "effect_mode": "none"},
+            }
+            mod_spec["batch_prefill_with_aux"] = {
+                "input_embeds": nn.spec.Tensor([1, "seq_len", self.hidden_size], self.dtype),
+                "logit_positions": nn.spec.Tensor(["batch_size"], "int32"),
+                "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
+                "$": {"param_mode": "packed", "effect_mode": "none"},
+            }
+            mod_spec["decode_with_aux"] = {
+                "input_embed": nn.spec.Tensor([1, 1, self.hidden_size], self.dtype),
+                "paged_kv_cache": nn.spec.Object(object_type=PagedKVCache),
+                "$": {"param_mode": "packed", "effect_mode": "none"},
+            }
+            del aux_dim  # not directly used here; output shape derived in runtime
         return nn.spec.ModuleSpec.from_raw(mod_spec, self)
 
 
